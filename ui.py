@@ -291,7 +291,7 @@ class DropTreeWidget(QTreeWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("TX Converter")
+        self.setWindowTitle("Flare TX Converter")
         self.setMinimumSize(960, 660)
         self._files:         list[Path]        = []
         self._worker_thread: QThread | None    = None
@@ -315,7 +315,7 @@ class MainWindow(QMainWindow):
         root_layout.setSpacing(8)
 
         # Header
-        header = QLabel("TX CONVERTER")
+        header = QLabel("FLARE TX CONVERTER")
         header.setStyleSheet(
             f"color: {ACCENT}; font-size: 18px; font-weight: bold; "
             f"letter-spacing: 4px; padding-bottom: 4px;"
