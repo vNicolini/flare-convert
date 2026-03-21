@@ -23,14 +23,18 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy,
     QSpinBox, QSplitter, QStatusBar, QToolButton,
+    QTreeWidget, QTreeWidgetItem,
     QVBoxLayout, QWidget,
 )
 
-from converter import ColorMode, ConversionJob, Tool, convert_file, output_path_for, tool_available
+from converter import TextureRole, ConversionJob, convert_file, output_path_for, maketx_available, resolve_maketx
+from ocio_parser import OcioConfig, OcioColorspaces, parse_ocio_config
+from texture_classifier import classify, group_key
 
-# QListWidgetItem data roles
-PATH_ROLE  = Qt.UserRole
-COLOR_ROLE = Qt.UserRole + 1   # stores ColorMode override (None = use global)
+# QTreeWidgetItem data roles
+PATH_ROLE     = Qt.UserRole
+COLOR_ROLE    = Qt.UserRole + 1   # TextureRole .value string or None
+IS_GROUP_ROLE = Qt.UserRole + 2   # bool — True on group header items
 
 # ---------------------------------------------------------------------------
 # Palette / theme
@@ -115,6 +119,27 @@ QComboBox QAbstractItemView {{
     background: {PANEL_BG};
     border: 1px solid {BORDER};
     selection-background-color: {ACCENT_DIM};
+}}
+
+/* ---- File tree ---- */
+QTreeWidget {{
+    background: {PANEL_BG};
+    border: 1px solid {BORDER};
+    border-radius: 4px;
+    alternate-background-color: #1e2022;
+}}
+QTreeWidget::item {{ padding: 2px 4px; }}
+QTreeWidget::item:selected {{ background: {ACCENT_DIM}; color: {ACCENT}; }}
+QTreeWidget::item:hover {{ background: #2a2d32; }}
+QHeaderView::section {{
+    background: {PANEL_BG};
+    border: none;
+    border-bottom: 1px solid {BORDER};
+    padding: 3px 6px;
+    color: {TEXT_DIM};
+    font-size: 10px;
+    letter-spacing: 1px;
+    text-transform: uppercase;
 }}
 
 /* ---- File list ---- */
@@ -214,7 +239,7 @@ class ConversionWorker(QObject):
 # Drag-and-drop file list
 # ---------------------------------------------------------------------------
 
-class DropListWidget(QListWidget):
+class DropTreeWidget(QTreeWidget):
     files_dropped = Signal(list)   # list[Path]
 
     SUPPORTED = {
@@ -226,18 +251,14 @@ class DropListWidget(QListWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAcceptDrops(True)
+        self.setSelectionMode(QTreeWidget.ExtendedSelection)
+        self.setHeaderLabels(["Name", "Role"])
+        self.setColumnWidth(0, 300)
+        self.setIndentation(16)
+        self.setRootIsDecorated(True)
+        self.setExpandsOnDoubleClick(True)
         self.setAlternatingRowColors(True)
-        self.setSelectionMode(QListWidget.ExtendedSelection)
-        self._placeholder_shown = True
-        self._update_placeholder()
-
-    def _update_placeholder(self):
-        if self.count() == 0:
-            self.setStyleSheet(
-                f"QListWidget {{ color: {TEXT_DIM}; }}"
-            )
-        else:
-            self.setStyleSheet("")
+        self.setUniformRowHeights(True)
 
     def dragEnterEvent(self, e: QDragEnterEvent):
         if e.mimeData().hasUrls():
@@ -262,6 +283,7 @@ class DropListWidget(QListWidget):
         e.acceptProposedAction()
 
 
+
 # ---------------------------------------------------------------------------
 # Main window
 # ---------------------------------------------------------------------------
@@ -269,14 +291,17 @@ class DropListWidget(QListWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("TX / TEX Converter")
-        self.setMinimumSize(900, 640)
-        self._files: list[Path] = []
-        self._worker_thread: QThread | None = None
-        self._global_cm: ColorMode = next(iter(ColorMode))  # default to first entry
+        self.setWindowTitle("TX Converter")
+        self.setMinimumSize(960, 660)
+        self._files:         list[Path]        = []
+        self._worker_thread: QThread | None    = None
+        self._global_cm:     TextureRole       = next(iter(TextureRole))
+        self._ocio_cfg:      OcioConfig | None = None   # must be set before _build_ui
 
         self._build_ui()
-        self._refresh_tool_status()
+        env_ocio = os.environ.get("OCIO", "")
+        if env_ocio:
+            self._load_ocio(env_ocio)
 
     # ------------------------------------------------------------------
     # UI construction
@@ -290,7 +315,7 @@ class MainWindow(QMainWindow):
         root_layout.setSpacing(8)
 
         # Header
-        header = QLabel("TX / TEX  CONVERTER")
+        header = QLabel("TX CONVERTER")
         header.setStyleSheet(
             f"color: {ACCENT}; font-size: 18px; font-weight: bold; "
             f"letter-spacing: 4px; padding-bottom: 4px;"
@@ -313,7 +338,7 @@ class MainWindow(QMainWindow):
         file_grp_layout = QVBoxLayout(file_grp)
         file_grp_layout.setSpacing(6)
 
-        self._file_list = DropListWidget()
+        self._file_list = DropTreeWidget()
         self._file_list.files_dropped.connect(self._add_files)
         self._file_list.itemSelectionChanged.connect(self._on_selection_changed)
         self._file_list.setToolTip("Drag & drop texture files or folders here")
@@ -324,11 +349,13 @@ class MainWindow(QMainWindow):
         add_btn.clicked.connect(self._browse_files)
         add_dir_btn = QPushButton("Add Folder…")
         add_dir_btn.clicked.connect(self._browse_dir)
-        clr_btn = QPushButton("Clear")
-        clr_btn.clicked.connect(self._clear_files)
         rem_btn = QPushButton("Remove Selected")
         rem_btn.clicked.connect(self._remove_selected)
-        for b in (add_btn, add_dir_btn, rem_btn, clr_btn):
+        clr_btn = QPushButton("Clear")
+        clr_btn.clicked.connect(self._clear_files)
+        self._expand_btn = QPushButton("⊟ Collapse All")
+        self._expand_btn.clicked.connect(self._toggle_expand_all)
+        for b in (add_btn, add_dir_btn, rem_btn, clr_btn, self._expand_btn):
             btn_row.addWidget(b)
         file_grp_layout.addLayout(btn_row)
 
@@ -351,41 +378,78 @@ class MainWindow(QMainWindow):
         opt_layout = QVBoxLayout(opt_grp)
         opt_layout.setSpacing(8)
 
-        # Tool
-        tool_row = QHBoxLayout()
-        tool_row.addWidget(QLabel("Tool"))
-        self._tool_combo = QComboBox()
-        self._tool_combo.addItem("maketx  (Arnold / OIIO → .tx)", Tool.MAKETX)
-        self._tool_combo.addItem("txmake  (RenderMan → .tex)",     Tool.TXMAKE)
-        self._tool_combo.currentIndexChanged.connect(self._refresh_tool_status)
-        tool_row.addWidget(self._tool_combo, stretch=1)
-        self._tool_status = QLabel()
-        self._tool_status.setFixedWidth(90)
-        self._tool_status.setAlignment(Qt.AlignCenter)
-        tool_row.addWidget(self._tool_status)
-        opt_layout.addLayout(tool_row)
+        # maketx binary — auto-detected, shown as read-only status
+        bin_row = QHBoxLayout()
+        bin_row.addWidget(QLabel("Binary"))
+        self._bin_label = QLineEdit()
+        self._bin_label.setReadOnly(True)
+        self._bin_label.setStyleSheet(f"color: {TEXT_DIM}; background: #111214;")
+        bin_row.addWidget(self._bin_label, stretch=1)
+        self._bin_status = QLabel()
+        self._bin_status.setFixedWidth(80)
+        self._bin_status.setAlignment(Qt.AlignCenter)
+        bin_row.addWidget(self._bin_status)
+        opt_layout.addLayout(bin_row)
+        self._refresh_binary_status()
 
-        # Color mode — doubles as per-selection override when items are selected
-        cm_row = QHBoxLayout()
-        self._cm_label = QLabel("Color Mode")
-        cm_row.addWidget(self._cm_label)
+        # OCIO config — top of options, drives colorspace combos
+        ocio_row = QHBoxLayout()
+        ocio_row.addWidget(QLabel("OCIO Config"))
+        self._ocio_edit = QLineEdit()
+        env_ocio = os.environ.get("OCIO", "")
+        self._ocio_edit.setPlaceholderText(env_ocio if env_ocio else "$OCIO (not set)")
+        self._ocio_edit.editingFinished.connect(self._reload_ocio)
+        ocio_row.addWidget(self._ocio_edit, stretch=1)
+        ocio_browse = QPushButton("…")
+        ocio_browse.setFixedWidth(28)
+        ocio_browse.clicked.connect(self._browse_ocio)
+        ocio_row.addWidget(ocio_browse)
+        self._ocio_status = QLabel()
+        self._ocio_status.setFixedWidth(80)
+        self._ocio_status.setAlignment(Qt.AlignCenter)
+        ocio_row.addWidget(self._ocio_status)
+        opt_layout.addLayout(ocio_row)
+
+        # Texture role — semantic intent, drives maketx flags
+        role_row = QHBoxLayout()
+        self._cm_label = QLabel("Texture Role")
+        role_row.addWidget(self._cm_label)
         self._cm_combo = QComboBox()
-        for cm in ColorMode:
-            self._cm_combo.addItem(cm.value, cm)
+        for role in TextureRole:
+            self._cm_combo.addItem(role.value, role)
         self._cm_combo.currentIndexChanged.connect(self._on_cm_changed)
-        cm_row.addWidget(self._cm_combo, stretch=1)
+        role_row.addWidget(self._cm_combo, stretch=1)
         self._cm_hint = QLabel("global")
         self._cm_hint.setStyleSheet(f"color: {TEXT_DIM}; font-size: 10px;")
         self._cm_hint.setFixedWidth(70)
-        cm_row.addWidget(self._cm_hint)
-        opt_layout.addLayout(cm_row)
+        role_row.addWidget(self._cm_hint)
+        opt_layout.addLayout(role_row)
+
+        # Source / target colorspace — read-only, populated from OCIO parser
+        src_row = QHBoxLayout()
+        src_row.addWidget(QLabel("Source CS"))
+        self._src_label = QLineEdit()
+        self._src_label.setReadOnly(True)
+        self._src_label.setPlaceholderText("load OCIO config…")
+        self._src_label.setStyleSheet(f"color: {TEXT_DIM}; background: #111214;")
+        src_row.addWidget(self._src_label, stretch=1)
+        opt_layout.addLayout(src_row)
+
+        dst_row = QHBoxLayout()
+        dst_row.addWidget(QLabel("Target CS"))
+        self._dst_label = QLineEdit()
+        self._dst_label.setReadOnly(True)
+        self._dst_label.setPlaceholderText("load OCIO config…")
+        self._dst_label.setStyleSheet(f"color: {TEXT_DIM}; background: #111214;")
+        dst_row.addWidget(self._dst_label, stretch=1)
+        opt_layout.addLayout(dst_row)
 
         # Threads
         thr_row = QHBoxLayout()
         thr_row.addWidget(QLabel("Threads"))
         self._threads_spin = QSpinBox()
         self._threads_spin.setRange(1, 32)
-        self._threads_spin.setValue(4)
+        self._threads_spin.setValue(8)
         thr_row.addWidget(self._threads_spin)
         thr_row.addStretch()
         opt_layout.addLayout(thr_row)
@@ -394,28 +458,13 @@ class MainWindow(QMainWindow):
         out_row = QHBoxLayout()
         out_row.addWidget(QLabel("Output Dir"))
         self._out_edit = QLineEdit()
-        self._out_edit.setPlaceholderText("Same as input (default)")
+        self._out_edit.setPlaceholderText("../TX  (default — relative paths supported)")
         out_row.addWidget(self._out_edit, stretch=1)
         out_browse = QPushButton("…")
         out_browse.setFixedWidth(28)
         out_browse.clicked.connect(self._browse_out_dir)
         out_row.addWidget(out_browse)
         opt_layout.addLayout(out_row)
-
-        # OCIO override
-        ocio_row = QHBoxLayout()
-        ocio_row.addWidget(QLabel("OCIO Config"))
-        self._ocio_edit = QLineEdit()
-        env_ocio = os.environ.get("OCIO", "")
-        self._ocio_edit.setPlaceholderText(
-            env_ocio if env_ocio else "$OCIO (not set)"
-        )
-        ocio_row.addWidget(self._ocio_edit, stretch=1)
-        ocio_browse = QPushButton("…")
-        ocio_browse.setFixedWidth(28)
-        ocio_browse.clicked.connect(self._browse_ocio)
-        ocio_row.addWidget(ocio_browse)
-        opt_layout.addLayout(ocio_row)
 
         right_layout.addWidget(opt_grp)
 
@@ -467,73 +516,223 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     # ------------------------------------------------------------------
-    # Item label helper
+    # Tree helpers
     # ------------------------------------------------------------------
 
-    def _current_tool(self) -> Tool:
-        """Always returns a Tool enum regardless of what currentData() gives back."""
-        d = self._tool_combo.currentData()
-        if isinstance(d, Tool):
-            return d
-        return Tool(self._tool_combo.currentText().split()[0])
+    def _all_leaf_items(self) -> list[QTreeWidgetItem]:
+        """Return every leaf (file) item in tree order."""
+        leaves = []
+        root = self._file_list.invisibleRootItem()
+        for gi in range(root.childCount()):
+            grp = root.child(gi)
+            for ci in range(grp.childCount()):
+                leaves.append(grp.child(ci))
+        return leaves
 
-    def _current_cm(self) -> ColorMode:
-        """Always returns a ColorMode enum regardless of what currentData() gives back."""
-        d = self._cm_combo.currentData()
-        if isinstance(d, ColorMode):
-            return d
-        # Fall back: match by .value against combo text
-        text = self._cm_combo.currentText()
-        for cm in ColorMode:
-            if cm.value == text:
-                return cm
-        return next(iter(ColorMode))  # absolute last resort
+    def _selected_items(self) -> list[QTreeWidgetItem]:
+        return [i for i in self._file_list.selectedItems()
+                if not i.data(0, IS_GROUP_ROLE)]
 
-    def _resolve_cm(self, item: QListWidgetItem) -> tuple[ColorMode | None, bool]:
-        """Return (ColorMode, is_overridden). Handles enum or string stored by Qt."""
-        raw = item.data(COLOR_ROLE)
-        if raw is None:
-            return self._global_cm, False
-        if isinstance(raw, ColorMode):
-            return raw, True
-        # Qt stored it as string — look up by value
-        for cm in ColorMode:
-            if cm.value == raw or cm == raw:
-                return cm, True
-        return None, True
+    def _selected_groups(self) -> list[QTreeWidgetItem]:
+        return [i for i in self._file_list.selectedItems()
+                if i.data(0, IS_GROUP_ROLE)]
 
-    def _item_label(self, item: QListWidgetItem) -> str:
-        """Build the display string for a file list item."""
-        p  = Path(item.data(PATH_ROLE))
-        cm, overridden = self._resolve_cm(item)
-        cm_str = cm.value if cm else "—"
-        tag    = f"*{cm_str}" if overridden else cm_str
-        # Fixed-width columns: filename (40) + colormode
-        name_col = p.name.ljust(40)
-        return f"{name_col}  {tag}"
+    def _find_or_create_group(self, key: str, role: TextureRole | None) -> QTreeWidgetItem:
+        root = self._file_list.invisibleRootItem()
+        for i in range(root.childCount()):
+            grp = root.child(i)
+            if grp.text(0) == key:
+                return grp
+        grp = QTreeWidgetItem(self._file_list, [key, ""])
+        grp.setData(0, IS_GROUP_ROLE, True)
+        grp.setData(0, COLOR_ROLE, role.value if role else None)
+        grp.setExpanded(True)
+        self._update_group_label(grp)
+        grp.setForeground(0, QColor(TEXT))
+        return grp
+
+    def _role_for_item(self, item: QTreeWidgetItem) -> TextureRole:
+        """Effective role: item override → parent override → global."""
+        raw = item.data(0, COLOR_ROLE)
+        if raw:
+            for r in TextureRole:
+                if r.value == raw:
+                    return r
+        # Check parent
+        parent = item.parent()
+        if parent:
+            raw_p = parent.data(0, COLOR_ROLE)
+            if raw_p:
+                for r in TextureRole:
+                    if r.value == raw_p:
+                        return r
+        return self._global_cm
+
+    def _update_leaf_label(self, item: QTreeWidgetItem):
+        p    = Path(item.data(0, PATH_ROLE))
+        role = self._role_for_item(item)
+        own  = item.data(0, COLOR_ROLE)          # item-level override
+        par  = item.parent()
+        par_override = par.data(0, COLOR_ROLE) if par else None
+        if own:
+            tag = f"*{role.value}"
+            item.setForeground(1, QColor(ACCENT))
+        elif par_override:
+            tag = role.value                      # inherited — no asterisk
+            item.setForeground(1, QColor(TEXT_DIM))
+        else:
+            tag = f"({role.value})"
+            item.setForeground(1, QColor(TEXT_DIM))
+        item.setText(0, p.name)
+        item.setText(1, tag)
+
+    def _update_group_label(self, grp: QTreeWidgetItem):
+        raw  = grp.data(0, COLOR_ROLE)
+        role = None
+        if raw:
+            for r in TextureRole:
+                if r.value == raw:
+                    role = r
+                    break
+        if role:
+            grp.setText(1, f"*{role.value}")
+            grp.setForeground(1, QColor(ACCENT))
+            grp.setForeground(0, QColor(ACCENT))
+        else:
+            grp.setText(1, f"({self._global_cm.value})")
+            grp.setForeground(1, QColor(TEXT_DIM))
+            grp.setForeground(0, QColor(TEXT))
+
+    def _item_label(self, item: QTreeWidgetItem) -> str:
+        """Kept for compatibility — returns col-0 text."""
+        return item.text(0)
+
+    def _resolve_cm(self, item: QTreeWidgetItem) -> tuple[TextureRole, bool]:
+        raw = item.data(0, COLOR_ROLE)
+        if raw:
+            for r in TextureRole:
+                if r.value == raw:
+                    return r, True
+        return self._global_cm, False
 
     def _refresh_all_labels(self):
-        """Called when global color mode changes — update every non-overridden item."""
-        for i in range(self._file_list.count()):
-            item = self._file_list.item(i)
-            if item.data(COLOR_ROLE) is None:
-                item.setText(self._item_label(item))
+        root = self._file_list.invisibleRootItem()
+        for gi in range(root.childCount()):
+            grp = root.child(gi)
+            if not grp.data(0, COLOR_ROLE):
+                self._update_group_label(grp)
+            for ci in range(grp.childCount()):
+                leaf = grp.child(ci)
+                if not leaf.data(0, COLOR_ROLE) and not grp.data(0, COLOR_ROLE):
+                    self._update_leaf_label(leaf)
+
+    # ------------------------------------------------------------------
+    # File management
+    # ------------------------------------------------------------------
 
     def _add_files(self, paths: list[Path]):
-        existing = {Path(self._file_list.item(i).data(PATH_ROLE))
-                    for i in range(self._file_list.count())}
+        existing = {Path(leaf.data(0, PATH_ROLE))
+                    for leaf in self._all_leaf_items()}
+        _role_order = {r: i for i, r in enumerate(TextureRole)}
+        paths = sorted(paths, key=lambda p: (
+            _role_order.get(classify(p) or self._global_cm, 99), p.name.lower()
+        ))
         added = 0
         for p in paths:
-            if p not in existing:
-                item = QListWidgetItem()
-                item.setData(PATH_ROLE,  str(p))
-                item.setData(COLOR_ROLE, None)
-                item.setText(self._item_label(item))
-                item.setToolTip(str(p))
-                self._file_list.addItem(item)
-                existing.add(p)
-                added += 1
-        self._status.showMessage(f"{self._file_list.count()} file(s) queued  (+{added} added)")
+            if p in existing:
+                continue
+            detected  = classify(p)
+            key       = group_key(p)
+            grp       = self._find_or_create_group(key, detected)
+            leaf      = QTreeWidgetItem(grp)
+            leaf.setData(0, PATH_ROLE,     str(p))
+            leaf.setData(0, IS_GROUP_ROLE, False)
+            leaf.setData(0, COLOR_ROLE,    None)   # leaf has no own override yet
+            leaf.setToolTip(0, str(p))
+            self._update_leaf_label(leaf)
+            existing.add(p)
+            added += 1
+        total = len(self._all_leaf_items())
+        self._status.showMessage(f"{total} file(s) queued  (+{added} added)")
+
+    # ------------------------------------------------------------------
+    # Combo helpers
+    # ------------------------------------------------------------------
+
+    def _current_cm(self) -> TextureRole:
+        d = self._cm_combo.currentData()
+        if isinstance(d, TextureRole):
+            return d
+        text = self._cm_combo.currentText()
+        for r in TextureRole:
+            if r.value == text:
+                return r
+        return next(iter(TextureRole))
+
+    # ------------------------------------------------------------------
+    # OCIO
+    # ------------------------------------------------------------------
+
+    def _browse_ocio(self):
+        f, _ = QFileDialog.getOpenFileName(self, "OCIO Config", "", "OCIO Config (*.ocio);;All Files (*)")
+        if f:
+            self._ocio_edit.setText(f)
+            self._load_ocio(f)
+
+    def _reload_ocio(self):
+        path = self._ocio_edit.text().strip() or os.environ.get("OCIO", "")
+        if path:
+            self._load_ocio(path)
+
+    def _load_ocio(self, path: str):
+        cfg = parse_ocio_config(path)
+        self._ocio_cfg = cfg
+        cs = cfg.colorspaces
+        if cfg.error or cs is None:
+            self._ocio_status.setText("⚠ fallback")
+            self._ocio_status.setStyleSheet(f"color: {WARN}; font-size: 10px;")
+            if cfg.error:
+                self._append_log(f"[OCIO] {cfg.error}\n")
+        else:
+            self._ocio_status.setText(f"✔ {cs.config_name}")
+            self._ocio_status.setStyleSheet(f"color: {SUCCESS}; font-size: 10px;")
+        self._update_cs_combos_for_role(self._current_cm())
+        if cs:
+            self._append_log(
+                f"[OCIO] {cs.config_name}  ←  {Path(path).name}\n"
+                f"       color (src)   → {cs.color}\n"
+                f"       linear (src)  → {cs.linear}\n"
+                f"       data          → {cs.data}\n"
+                f"       target        → {cs.target}\n"
+            )
+
+    def _suggested_src_for_role(self, role: TextureRole) -> tuple[str, str] | None:
+        if self._ocio_cfg is None or self._ocio_cfg.colorspaces is None:
+            return None
+        cs = self._ocio_cfg.colorspaces
+        if role == TextureRole.COLOR:
+            return (cs.color,  cs.target)
+        if role in (TextureRole.LINEAR, TextureRole.HDRI):
+            return (cs.linear, cs.target)
+        return None  # DATA / PASSTHRU — no conversion
+
+    def _update_cs_combos_for_role(self, role: TextureRole):
+        if not hasattr(self, "_src_label"):
+            return
+        pair = self._suggested_src_for_role(role)
+        no_convert = role in (TextureRole.DATA, TextureRole.PASSTHRU)
+        dim    = f"color: {TEXT_DIM}; background: #111214;"
+        active = f"color: {TEXT};     background: #111214;"
+        if no_convert or pair is None:
+            self._src_label.setStyleSheet(dim)
+            self._dst_label.setStyleSheet(dim)
+            self._src_label.setText("— no conversion —")
+            self._dst_label.setText("— no conversion —")
+        else:
+            self._src_label.setStyleSheet(active)
+            self._dst_label.setStyleSheet(active)
+            self._src_label.setText(pair[0])
+            self._dst_label.setText(pair[1])
 
     def _browse_files(self):
         paths, _ = QFileDialog.getOpenFileNames(
@@ -546,7 +745,7 @@ class MainWindow(QMainWindow):
     def _browse_dir(self):
         d = QFileDialog.getExistingDirectory(self, "Select Folder")
         if d:
-            exts = DropListWidget.SUPPORTED
+            exts = DropTreeWidget.SUPPORTED
             paths = [p for p in Path(d).iterdir() if p.is_file() and p.suffix.lower() in exts]
             self._add_files(sorted(paths))
 
@@ -554,129 +753,207 @@ class MainWindow(QMainWindow):
         self._file_list.clear()
         self._status.showMessage("Queue cleared")
 
+    def _toggle_expand_all(self):
+        root = self._file_list.invisibleRootItem()
+        if root.childCount() == 0:
+            return
+        # Determine state from first group
+        expand = not root.child(0).isExpanded()
+        for i in range(root.childCount()):
+            root.child(i).setExpanded(expand)
+        self._expand_btn.setText("⊟ Collapse All" if expand else "⊞ Expand All")
+
     def _remove_selected(self):
-        for item in self._file_list.selectedItems():
-            self._file_list.takeItem(self._file_list.row(item))
-        self._status.showMessage(f"{self._file_list.count()} file(s) queued")
+        for leaf in self._selected_items():
+            grp = leaf.parent()
+            if grp:
+                grp.removeChild(leaf)
+                if grp.childCount() == 0:
+                    self._file_list.invisibleRootItem().removeChild(grp)
+        for grp in self._selected_groups():
+            if grp.childCount() == 0:
+                self._file_list.invisibleRootItem().removeChild(grp)
+        self._status.showMessage(f"{len(self._all_leaf_items())} file(s) queued")
 
     def _on_selection_changed(self):
-        """Update Color Mode combo to reflect the current selection."""
-        selected = self._file_list.selectedItems()
+        leaves   = self._selected_items()
+        groups   = self._selected_groups()
+        selected = leaves + groups
         self._cm_combo.blockSignals(True)
         if not selected:
-            # Restore global value
-            global_cm = self._global_cm
-            idx = self._cm_combo.findText(global_cm.value)
+            idx = self._cm_combo.findText(self._global_cm.value)
             self._cm_combo.setCurrentIndex(idx if idx >= 0 else 0)
             self._cm_hint.setText("global")
             self._cm_hint.setStyleSheet(f"color: {TEXT_DIM}; font-size: 10px;")
         else:
-            overrides = {item.data(COLOR_ROLE) for item in selected}
+            overrides = {i.data(0, COLOR_ROLE) for i in selected}
             if len(overrides) == 1:
-                val = next(iter(overrides))
-                # val is a string (.value) or None
+                val     = next(iter(overrides))
                 display = val if val else self._global_cm.value
-                idx = self._cm_combo.findText(display)
+                idx     = self._cm_combo.findText(display)
                 self._cm_combo.setCurrentIndex(idx if idx >= 0 else 0)
             else:
-                self._cm_combo.setCurrentIndex(-1)   # mixed selection
-            n = len(selected)
+                self._cm_combo.setCurrentIndex(-1)
+            n = len(leaves) + len(groups)
             self._cm_hint.setText(f"{n} selected")
             self._cm_hint.setStyleSheet(f"color: {ACCENT}; font-size: 10px;")
         self._cm_combo.blockSignals(False)
 
     def _on_cm_changed(self):
-        """Color Mode combo changed — write override or update global."""
-        selected = self._file_list.selectedItems()
-        cm = self._current_cm()
-        if not selected:
-            # No selection → update the stored global and refresh unoverridden labels
-            self._global_cm = cm
+        role   = self._current_cm()
+        store  = role.value
+        leaves = self._selected_items()
+        groups = self._selected_groups()
+        if not leaves and not groups:
+            self._global_cm = role
             self._refresh_all_labels()
         else:
-            # Selection active → write as per-item override
-            store = cm.value
-            for item in selected:
-                item.setData(COLOR_ROLE, store)
-                item.setText(self._item_label(item))
-                item.setForeground(QColor(ACCENT))
+            for grp in groups:
+                # Groups always store their override explicitly — never clear to None
+                grp.setData(0, COLOR_ROLE, store)
+                self._update_group_label(grp)
+                for ci in range(grp.childCount()):
+                    child = grp.child(ci)
+                    # Clear leaf override if it now matches the group
+                    if child.data(0, COLOR_ROLE) == store:
+                        child.setData(0, COLOR_ROLE, None)
+                    self._update_leaf_label(child)
+            for leaf in leaves:
+                # Determine what the leaf would inherit without an override
+                parent_role = None
+                grp = leaf.parent()
+                if grp:
+                    raw_p = grp.data(0, COLOR_ROLE)
+                    if raw_p:
+                        for r in TextureRole:
+                            if r.value == raw_p:
+                                parent_role = r
+                                break
+                effective_parent = parent_role or self._global_cm
+                # Store None if the chosen role matches what would be inherited
+                leaf.setData(0, COLOR_ROLE, None if role == effective_parent else store)
+                self._update_leaf_label(leaf)
+        self._update_cs_combos_for_role(role)
 
-    def _refresh_all_labels(self):
-        """Refresh labels of all non-overridden items after global color mode change."""
-        for i in range(self._file_list.count()):
-            item = self._file_list.item(i)
-            if item.data(COLOR_ROLE) is None:
-                item.setText(self._item_label(item))
-
-    # ------------------------------------------------------------------
-    # Tool availability badge
-    # ------------------------------------------------------------------
-
-    def _refresh_tool_status(self):
-        tool: Tool = self._current_tool()
-        ok = tool_available(tool)
-        if ok:
-            self._tool_status.setText("✔ found")
-            self._tool_status.setStyleSheet(f"color: {SUCCESS}; font-size: 10px;")
+    def _refresh_binary_status(self):
+        binary = resolve_maketx()
+        if binary:
+            self._bin_label.setText(binary)
+            self._bin_status.setText("✔ found")
+            self._bin_status.setStyleSheet(f"color: {SUCCESS}; font-size: 10px;")
         else:
-            self._tool_status.setText("✘ not found")
-            self._tool_status.setStyleSheet(f"color: {ERROR}; font-size: 10px;")
-
-    # ------------------------------------------------------------------
-    # Output / OCIO browsing
-    # ------------------------------------------------------------------
+            self._bin_label.setText("not found")
+            self._bin_status.setText("✘ missing")
+            self._bin_status.setStyleSheet(f"color: {ERROR}; font-size: 10px;")
 
     def _browse_out_dir(self):
         d = QFileDialog.getExistingDirectory(self, "Output Directory")
         if d:
             self._out_edit.setText(d)
 
-    def _browse_ocio(self):
-        f, _ = QFileDialog.getOpenFileName(self, "OCIO Config", "", "OCIO Config (*.ocio);;All Files (*)")
-        if f:
-            self._ocio_edit.setText(f)
+    def _build_jobs(self) -> list[ConversionJob]:
+        threads:     int  = self._threads_spin.value()
+        ocio:        str  = self._ocio_edit.text().strip() or os.environ.get("OCIO", "")
+        out_dir_str: str  = self._out_edit.text().strip()
+        out_dir = out_dir_str if out_dir_str else None
+        jobs = []
+        for leaf in self._all_leaf_items():
+            p    = Path(leaf.data(0, PATH_ROLE))
+            role = self._role_for_item(leaf)
+            pair = self._suggested_src_for_role(role)
+            no_conv = role in (TextureRole.DATA, TextureRole.PASSTHRU) or pair is None
+            src_cs  = "" if no_conv else pair[0]
+            dst_cs  = "" if no_conv else pair[1]
+            out     = output_path_for(p, out_dir)
+            jobs.append(ConversionJob(
+                input_path=p, output_path=out,
+                role=role,
+                src_colorspace=src_cs, dst_colorspace=dst_cs,
+                threads=threads, ocio=ocio,
+            ))
+        return jobs
+
+    def _on_file_done(self, index: int, success: bool):
+        leaves = self._all_leaf_items()
+        if index >= len(leaves):
+            return
+        leaf = leaves[index]
+        col  = SUCCESS if success else ERROR
+        mark = "✔" if success else "✘"
+        leaf.setForeground(0, QColor(col))
+        leaf.setForeground(1, QColor(col))
+        leaf.setText(0, f"{mark} {Path(leaf.data(0, PATH_ROLE)).name}")
+
+    def _on_finished(self):
+        import time
+        elapsed = time.monotonic() - getattr(self, "_start_time", time.monotonic())
+        mins, secs = divmod(int(elapsed), 60)
+        time_str = f"{mins}m {secs:02d}s" if mins else f"{secs}s"
+
+        self._convert_btn.setEnabled(True)
+        self._cancel_btn.setVisible(False)
+        leaves = self._all_leaf_items()
+        ok     = sum(1 for l in leaves if l.text(0).startswith("✔"))
+        total  = len(leaves)
+
+        # Find the common root of all output directories
+        out_dirs = getattr(self, "_output_dirs", [])
+        if len(out_dirs) == 1:
+            main_out = out_dirs[0]
+        elif out_dirs:
+            from pathlib import PurePath
+            common = PurePath(out_dirs[0])
+            for d in out_dirs[1:]:
+                parts_a = common.parts
+                parts_b = PurePath(d).parts
+                shared  = [p for p, q in zip(parts_a, parts_b) if p == q]
+                common  = PurePath(*shared) if shared else PurePath(out_dirs[0])
+            main_out = str(common)
+        else:
+            main_out = "—"
+
+        summary = (
+            f"\n{'─'*60}\n"
+            f"  Finished  {ok}/{total} in {time_str})\n"
+            f"  Output:  {main_out}\n"
+            f"{'─'*60}\n"
+        )
+        self._log.appendPlainText(summary)
+        self._status.showMessage(f"Done — {ok}/{total} in {time_str}  →  {main_out}")
+
+        if self._worker_thread:
+            self._worker_thread.quit()
+            self._worker_thread.wait()
+
+
 
     # ------------------------------------------------------------------
     # Conversion
     # ------------------------------------------------------------------
 
-    def _build_jobs(self) -> list[ConversionJob]:
-        tool: Tool           = self._current_tool()
-        global_color: ColorMode = self._current_cm()
-        threads: int     = self._threads_spin.value()
-        ocio: str        = self._ocio_edit.text().strip()
-        out_dir_str: str = self._out_edit.text().strip()
-        out_dir = Path(out_dir_str) if out_dir_str else None
-
-        jobs = []
-        for i in range(self._file_list.count()):
-            item  = self._file_list.item(i)
-            p     = Path(item.data(PATH_ROLE))
-            color, _ = self._resolve_cm(item)
-            color = color or global_color
-            out   = output_path_for(p, tool, out_dir)
-            jobs.append(ConversionJob(
-                input_path=p, output_path=out,
-                tool=tool, color_mode=color,
-                threads=threads, ocio=ocio,
-            ))
-        return jobs
-
     def _start_conversion(self):
-        if self._file_list.count() == 0:
+        if not self._all_leaf_items():
+            from PySide6.QtWidgets import QMessageBox
             QMessageBox.warning(self, "No files", "Add at least one texture file.")
             return
 
-        tool: Tool = self._current_tool()
-        if not tool_available(tool):
+        if not maketx_available():
+            from PySide6.QtWidgets import QMessageBox
             QMessageBox.critical(
-                self, "Tool not found",
-                f"'{tool.value}' was not found in PATH.\n"
-                "Make sure you launched this script inside the correct Rez context."
+                self, "Binary not found",
+                "No maketx-compatible binary found in PATH.\n"
+                "Expected: rmanmaketx (RenderMan 27+) or maketx (Arnold/OIIO).\n"
+                "Make sure you launched inside the correct Rez context."
             )
             return
 
         jobs = self._build_jobs()
+        binary = resolve_maketx()
+
+        import time
+        self._start_time = time.monotonic()
+        # Collect unique output directories for the summary
+        self._output_dirs = sorted({str(j.output_path.parent) for j in jobs})
 
         self._progress.setMaximum(len(jobs))
         self._progress.setValue(0)
@@ -685,8 +962,7 @@ class MainWindow(QMainWindow):
         self._cancel_btn.setVisible(True)
         self._log.appendPlainText(
             f"\n{'─'*60}\n"
-            f"  Starting {len(jobs)} conversion(s)\n"
-            f"  Tool: {tool.value}   Mode: {self._cm_combo.currentText()}\n"
+            f"  Starting {len(jobs)} conversion(s)  [{binary}]\n"
             f"{'─'*60}\n"
         )
 
@@ -718,32 +994,6 @@ class MainWindow(QMainWindow):
         if self._verbose_chk.isChecked():
             self._append_log(text)
 
-    def _on_file_done(self, index: int, success: bool):
-        item = self._file_list.item(index)
-        if item:
-            if success:
-                item.setForeground(QColor(SUCCESS))
-                item.setText("✔ " + item.text().lstrip("✘✔ "))
-            else:
-                item.setForeground(QColor(ERROR))
-                item.setText("✘ " + item.text().lstrip("✘✔ "))
-
-    def _on_finished(self):
-        self._convert_btn.setEnabled(True)
-        self._cancel_btn.setVisible(False)
-        total = self._file_list.count()
-        ok = sum(
-            1 for i in range(total)
-            if self._file_list.item(i).text().startswith("✔")
-        )
-        self._status.showMessage(f"Done — {ok}/{total} succeeded")
-        self._log.appendPlainText(f"\n{'─'*60}\n  Finished  {ok}/{total} OK\n{'─'*60}\n")
-        if self._worker_thread:
-            self._worker_thread.quit()
-            self._worker_thread.wait()
-
-
-# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
