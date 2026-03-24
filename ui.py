@@ -291,7 +291,7 @@ class DropTreeWidget(QTreeWidget):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Flare TX Converter")
+        self.setWindowTitle("TX Converter")
         self.setMinimumSize(960, 660)
         self._files:         list[Path]        = []
         self._worker_thread: QThread | None    = None
@@ -315,7 +315,7 @@ class MainWindow(QMainWindow):
         root_layout.setSpacing(8)
 
         # Header
-        header = QLabel("FLARE TX CONVERTER")
+        header = QLabel("TX  CONVERTER")
         header.setStyleSheet(
             f"color: {ACCENT}; font-size: 18px; font-weight: bold; "
             f"letter-spacing: 4px; padding-bottom: 4px;"
@@ -465,6 +465,10 @@ class MainWindow(QMainWindow):
         out_browse.clicked.connect(self._browse_out_dir)
         out_row.addWidget(out_browse)
         opt_layout.addLayout(out_row)
+
+        self._keep_parent_chk = QCheckBox("Keep parent folder in output path")
+        self._keep_parent_chk.setChecked(True)
+        opt_layout.addWidget(self._keep_parent_chk)
 
         right_layout.addWidget(opt_grp)
 
@@ -809,12 +813,12 @@ class MainWindow(QMainWindow):
             self._refresh_all_labels()
         else:
             for grp in groups:
-                # Groups always store their override explicitly — never clear to None
-                grp.setData(0, COLOR_ROLE, store)
+                # Clear group override if the chosen role matches the global — restores default appearance
+                grp.setData(0, COLOR_ROLE, None if role == self._global_cm else store)
                 self._update_group_label(grp)
                 for ci in range(grp.childCount()):
                     child = grp.child(ci)
-                    # Clear leaf override if it now matches the group
+                    # Clear leaf override if it now matches the effective group role
                     if child.data(0, COLOR_ROLE) == store:
                         child.setData(0, COLOR_ROLE, None)
                     self._update_leaf_label(child)
@@ -856,6 +860,7 @@ class MainWindow(QMainWindow):
         ocio:        str  = self._ocio_edit.text().strip() or os.environ.get("OCIO", "")
         out_dir_str: str  = self._out_edit.text().strip()
         out_dir = out_dir_str if out_dir_str else None
+        keep_parent: bool = self._keep_parent_chk.isChecked()
         jobs = []
         for leaf in self._all_leaf_items():
             p    = Path(leaf.data(0, PATH_ROLE))
@@ -864,7 +869,7 @@ class MainWindow(QMainWindow):
             no_conv = role in (TextureRole.DATA, TextureRole.PASSTHRU) or pair is None
             src_cs  = "" if no_conv else pair[0]
             dst_cs  = "" if no_conv else pair[1]
-            out     = output_path_for(p, out_dir)
+            out     = output_path_for(p, out_dir, keep_parent)
             jobs.append(ConversionJob(
                 input_path=p, output_path=out,
                 role=role,
@@ -914,7 +919,7 @@ class MainWindow(QMainWindow):
 
         summary = (
             f"\n{'─'*60}\n"
-            f"  Finished  {ok}/{total} in {time_str})\n"
+            f"  Finished  {ok}/{total} in {time_str}\n"
             f"  Output:  {main_out}\n"
             f"{'─'*60}\n"
         )

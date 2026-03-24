@@ -100,13 +100,15 @@ def _build_cmd(job: ConversionJob) -> list[str]:
 # Output path helper
 # ---------------------------------------------------------------------------
 
-def output_path_for(input_path: Path, out_dir: str | None = None) -> Path:
+def output_path_for(input_path: Path, out_dir: str | None = None, keep_parent: bool = True) -> Path:
     if out_dir is None:
         base = input_path.parent.parent / "TX"
     else:
         p = Path(out_dir)
         base = (input_path.parent / p).resolve() if not p.is_absolute() else p
-    return base / input_path.parent.name / (input_path.stem + ".tx")
+    if keep_parent:
+        return base / input_path.parent.name / (input_path.stem + ".tx")
+    return base / (input_path.stem + ".tx")
 
 
 # ---------------------------------------------------------------------------
