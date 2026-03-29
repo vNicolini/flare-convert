@@ -105,7 +105,11 @@ def output_path_for(input_path: Path, out_dir: str | None = None, keep_parent: b
         base = input_path.parent.parent / "TX"
     else:
         p = Path(out_dir)
-        base = (input_path.parent / p).resolve() if not p.is_absolute() else p
+        if p.is_absolute():
+            base = p
+        else:
+            # Resolve relative to input's parent without touching the filesystem
+            base = Path(os.path.normpath(input_path.parent / p))
     if keep_parent:
         return base / input_path.parent.name / (input_path.stem + ".tx")
     return base / (input_path.stem + ".tx")
@@ -122,6 +126,11 @@ def convert_file(
     cmd = _build_cmd(job)
     if log_cb:
         log_cb(f"[CMD] {' '.join(cmd)}\n")
+
+    if not job.output_path.suffix:
+        if log_cb:
+            log_cb(f"[ERROR] Output path has no extension — aborting to protect directory: {job.output_path}\n")
+        return 1
 
     job.output_path.parent.mkdir(parents=True, exist_ok=True)
 
