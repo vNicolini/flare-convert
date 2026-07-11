@@ -2,14 +2,14 @@
 
 TX/TEX texture converter for OpenColorIO-powered workflows.
 
-Designed to convert various image formats into RenderMan 27+ OpenEXR textures (.tx files) or standard OpenEXR textures (`.exr`) using OCIO color management via `maketx`/`rmanmaketx` binaries.
+Designed to convert various image formats into mipmapped OpenEXR textures (.tx files) or standard OpenEXR textures (`.exr`) using OCIO color management via `maketx`/`txmake` binaries.
 
 ## Overview
 
 The flare-convert project provides a GUI tool for converting source images to high‑quality, production‑ready texture formats. It integrates with Rez environments and OpenColorIO to support professional VFX and CGI workflows.
 
 ### What it does:
-- Converts input textures (EXR, PNG, JPEG, etc.) to OpenEXR (`.exr`) or RenderMan `.tx` files via `maketx`/`rmanmaketx`
+- Converts input textures (EXR, PNG, JPEG, etc.) to OpenEXR (`.exr`) or mipmapped `.tx` files via `maketx`/`txmake`
 - Applies color transformations using OCIO config (.ocio) files
 - Preserves texture metadata like alpha channels, mipmaps, and data windows
 - Runs within Rez packages for reproducible environments
@@ -36,7 +36,7 @@ The GUI will show environment warnings if prerequisites aren't met, but you can 
 ## Features
 
 ### Core Functionality:
-- **File Conversion** — Batch convert images to `.exr` (default) or RenderMan `.tx`
+- **File Conversion** — Batch convert images to `.exr` (default) or mipmapped `.tx`
 - **Color Management** — Apply OCIO transforms for ACES2065‑1, Rec.709, sRGB, etc.
 - **Texture Roles** — Support Color, Linear, HDRI, Data, and Pass-through textures
 - **OCIO Config Override** — Per-file config path via `.ocio` dropdown
@@ -51,7 +51,7 @@ The GUI will show environment warnings if prerequisites aren't met, but you can 
 
 ### Architecture:
 - Built on Qt6/PySide6 for cross‑platform UI
-- Uses OpenImageIO’s `maketx` / RenderMan 27+ `rmanmaketx` binaries
+- Uses OpenImageIO’s `maketx` binaries
 - Modular design with ConverterJob dataclass defining conversion parameters
 
 ### Texture Roles:
